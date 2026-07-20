@@ -163,6 +163,33 @@ function fmtDate(ms) {
 
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+/* シークバー用: 一度おしたら、指が画面のどこへ動いてもバー操作をつづける。
+ * 横方向(clientX)だけを読むので、指が上下にずれても大丈夫。 */
+function attachScrub(wrap, opts) {
+  wrap.addEventListener('pointerdown', (e) => {
+    if (opts.enabled && !opts.enabled()) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const calc = (ev) => {
+      const r = wrap.getBoundingClientRect();
+      const max = opts.getMax() || 0;
+      return clamp((ev.clientX - r.left) / r.width, 0, 1) * max;
+    };
+    if (opts.onStart) opts.onStart();
+    opts.onScrub(calc(e));
+    const move = (ev) => opts.onScrub(calc(ev));
+    const up = (ev) => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+      if (opts.onEnd) opts.onEnd(calc(ev));
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+}
+
 /* ============================================================
  * Player: 動画1本ぶんの再生・ズーム・マーカー
  * ============================================================ */
@@ -191,6 +218,7 @@ class Player {
             <div class="marks"></div>
           </div>
           <span class="time-label t-label">0:00.000 / 0:00.000</span>
+          <button class="big-btn b-gear" title="そうさボタンを出す/かくす">⚙</button>
         </div>
         <div class="ctrl-row">
           <button class="big-btn b-back">◀ コマ戻し</button>
@@ -250,6 +278,7 @@ class Player {
     q('.b-fwd').addEventListener('click', () => this.step(1));
     this.speedSel.addEventListener('change', () => {
       this.video.playbackRate = parseFloat(this.speedSel.value);
+      if (this.opts.onSpeedChange) this.opts.onSpeedChange(this);
     });
     this.fpsSel.addEventListener('change', () => {
       if (!this.entry) return;
@@ -265,14 +294,25 @@ class Player {
       if (this.opts.onLoaded) this.opts.onLoaded(this);
     });
 
-    /* --- シーク --- */
-    this.seek.addEventListener('pointerdown', () => { this.scrubbing = true; });
-    this.seek.addEventListener('pointerup', () => { this.scrubbing = false; });
-    this.seek.addEventListener('input', () => {
-      if (!this.entry) return;
-      this.video.currentTime = parseFloat(this.seek.value);
-      if (this.opts.onScrub) this.opts.onScrub(this);
+    /* --- シーク(指がバーから離れてもドラッグ継続、動画はリアルタイム追従) --- */
+    this.seekWrap = q('.seek-wrap');
+    attachScrub(this.seekWrap, {
+      enabled: () => !!this.entry,
+      getMax: () => this.duration,
+      onStart: () => { this.scrubbing = true; this.video.pause(); },
+      onScrub: (t) => {
+        this.seek.value = t;
+        this.requestScrub(t);
+        if (this.opts.onScrub) this.opts.onScrub(this);
+      },
+      onEnd: (t) => {
+        this.scrubbing = false;
+        this.seekTo(t);
+        if (this.opts.onScrub) this.opts.onScrub(this);
+      }
     });
+    this.video.addEventListener('seeked', () => this.flushSeek());
+    q('.b-gear').addEventListener('click', () => this.root.classList.toggle('show-ctrl'));
 
     /* --- ズーム/パン --- */
     q('.b-zin').addEventListener('click', () => this.zoomAtCenter(1.3));
@@ -374,7 +414,24 @@ class Player {
 
   seekTo(t) {
     if (!this.entry) return;
+    this.pendingSeek = null;
     this.video.currentTime = clamp(t, 0, this.duration || 0);
+  }
+
+  /* ドラッグ中のシーク: 前のシークが終わってから最新の位置だけを反映する
+   * (シーク要求を渋滞させないことで、動画がリアルタイムに追従する) */
+  requestScrub(t) {
+    if (!this.entry) return;
+    this.pendingSeek = clamp(t, 0, this.duration || 0);
+    if (!this.video.seeking) this.flushSeek();
+  }
+
+  flushSeek() {
+    if (this.pendingSeek == null) return;
+    const t = this.pendingSeek;
+    this.pendingSeek = null;
+    if (this.video.fastSeek) this.video.fastSeek(t);
+    else this.video.currentTime = t;
   }
 
   step(n) {
@@ -429,7 +486,8 @@ class Player {
       };
       if (this.duration) setPos();
       else this.video.addEventListener('loadedmetadata', setPos, { once: true });
-      tick.addEventListener('click', () => {
+      tick.addEventListener('pointerdown', (ev) => {
+        ev.stopPropagation();
         this.video.pause();
         this.seekTo(t);
         if (this.opts.onScrub) this.opts.onScrub(this);
@@ -654,38 +712,54 @@ $('singleSelect').addEventListener('change', () => {
  * ============================================================ */
 class Compare {
   constructor() {
-    this.offset = 0; // 右の時刻 = 左の時刻 + offset
+    /* 左の時刻aLと右の時刻aRを「同じしゅんかん」として対応づける基準点(アンカー)。
+     * 左右の再生速度がちがっても tR = aR + (tL - aL) × (右速度/左速度) で追従する。
+     * (お手本がもともとスロー録画のときは右だけ1倍などにできる) */
+    this.aL = 0;
+    this.aR = 0;
     this.masterPlaying = false;
+    this.masterScrubbing = false;
 
     this.playerL = new Player($('compareHolderL'), {
       onMetaChange: () => renderLibrary(),
       onLoaded: (p) => { $('masterSeek').max = p.duration; },
-      onScrub: () => this.followFromLeft()
+      onScrub: () => this.followFromLeft(),
+      onSpeedChange: () => this.onSpeedChange()
     });
     this.playerR = new Player($('compareHolderR'), {
-      onMetaChange: () => renderLibrary()
+      onMetaChange: () => renderLibrary(),
+      onSpeedChange: () => this.onSpeedChange()
     });
 
     $('masterPlay').addEventListener('click', () => this.toggleMaster());
     $('masterSpeed').addEventListener('change', () => {
-      const r = parseFloat($('masterSpeed').value);
-      this.playerL.video.playbackRate = r;
-      this.playerR.video.playbackRate = r;
+      // まとめて両方を変更(そのあと左右べつべつに変えてもOK)
       this.playerL.speedSel.value = $('masterSpeed').value;
       this.playerR.speedSel.value = $('masterSpeed').value;
+      this.onSpeedChange();
     });
     $('masterStepBack').addEventListener('click', () => this.stepBoth(-1));
     $('masterStepFwd').addEventListener('click', () => this.stepBoth(1));
-    $('masterSeek').addEventListener('input', () => {
-      this.pauseBoth();
-      this.seekBoth(parseFloat($('masterSeek').value));
+
+    attachScrub(document.querySelector('.master-seek-wrap'), {
+      enabled: () => !!this.playerL.entry,
+      getMax: () => this.playerL.duration,
+      onStart: () => { this.masterScrubbing = true; this.pauseBoth(); },
+      onScrub: (t) => {
+        $('masterSeek').value = t;
+        this.playerL.requestScrub(t);
+        if (this.playerR.entry) this.playerR.requestScrub(this.mapped(t));
+      },
+      onEnd: (t) => { this.masterScrubbing = false; this.seekBoth(t); }
     });
 
     $('offsetBack').addEventListener('click', () => this.nudgeOffset(-1));
     $('offsetFwd').addEventListener('click', () => this.nudgeOffset(1));
     $('offsetReset').addEventListener('click', () => {
-      this.offset = 0;
-      this.playerR.seekTo(this.playerL.time);
+      if (!this.ready()) return;
+      this.aL = this.playerL.time;
+      this.aR = this.playerL.time;
+      this.playerR.seekTo(this.mapped(this.playerL.time));
       this.updateOffsetLabel();
     });
 
@@ -705,10 +779,23 @@ class Compare {
 
   ready() { return this.playerL.entry && this.playerR.entry; }
 
-  baseRate() { return parseFloat($('masterSpeed').value); }
+  rateL() { return parseFloat(this.playerL.speedSel.value); }
+  rateR() { return parseFloat(this.playerR.speedSel.value); }
+  k() { return this.rateR() / this.rateL(); }
+  mapped(tL) { return this.aR + (tL - this.aL) * this.k(); }
+
+  onSpeedChange() {
+    // 速度をかえた瞬間の位置を新しい基準にして、ズレを持ちこさない
+    if (this.ready()) {
+      this.aL = this.playerL.time;
+      this.aR = this.playerR.time;
+    }
+    this.playerL.video.playbackRate = this.rateL();
+    this.playerR.video.playbackRate = this.rateR();
+  }
 
   syncTick() {
-    if (this.playerL.entry) {
+    if (this.playerL.entry && !this.masterScrubbing) {
       $('masterSeek').value = this.playerL.time;
       $('masterTime').textContent = fmtTime(this.playerL.time);
     }
@@ -717,11 +804,11 @@ class Compare {
       this.pauseBoth();
       return;
     }
-    const base = this.baseRate();
-    const drift = this.playerR.time - (this.playerL.time + this.offset); // +なら右が先行
+    const base = this.rateR();
+    const drift = this.playerR.time - this.mapped(this.playerL.time); // +なら右が先行
     if (Math.abs(drift) > 0.3) {
       // 大きくズレたときだけシークで戻す
-      this.playerR.video.currentTime = clamp(this.playerL.time + this.offset, 0, this.playerR.duration);
+      this.playerR.video.currentTime = clamp(this.mapped(this.playerL.time), 0, this.playerR.duration);
       this.playerR.video.playbackRate = base;
     } else if (Math.abs(drift) > 0.02) {
       // 速度を1割だけ変えて、やんわり追いつかせる
@@ -733,17 +820,20 @@ class Compare {
 
   loadSide(side, entry) {
     (side === 'L' ? this.playerL : this.playerR).load(entry);
+    this.aL = 0;
+    this.aR = 0;
     this.pauseBoth();
+    this.updateOffsetLabel();
   }
 
   followFromLeft() {
     if (!this.ready()) return;
-    this.playerR.seekTo(this.playerL.time + this.offset);
+    this.playerR.requestScrub(this.mapped(this.playerL.time));
   }
 
   seekBoth(t) {
     this.playerL.seekTo(t);
-    if (this.playerR.entry) this.playerR.seekTo(t + this.offset);
+    if (this.playerR.entry) this.playerR.seekTo(this.mapped(t));
   }
 
   stepBoth(n) {
@@ -758,10 +848,10 @@ class Compare {
     if (this.masterPlaying) {
       this.pauseBoth();
     } else {
-      const r = this.baseRate();
-      this.playerL.video.playbackRate = r;
-      this.playerR.video.playbackRate = r;
-      this.playerR.video.currentTime = clamp(this.playerL.time + this.offset, 0, this.playerR.duration);
+      // それぞれの「はやさ」設定のまま同時再生する
+      this.playerL.video.playbackRate = this.rateL();
+      this.playerR.video.playbackRate = this.rateR();
+      this.playerR.video.currentTime = clamp(this.mapped(this.playerL.time), 0, this.playerR.duration);
       this.playerL.video.play();
       this.playerR.video.play();
       this.masterPlaying = true;
@@ -772,7 +862,7 @@ class Compare {
   pauseBoth() {
     this.playerL.video.pause();
     this.playerR.video.pause();
-    if (this.playerR.entry) this.playerR.video.playbackRate = this.baseRate();
+    if (this.playerR.entry) this.playerR.video.playbackRate = this.rateR();
     this.masterPlaying = false;
     $('masterPlay').textContent = '▶ 両方さいせい';
   }
@@ -780,14 +870,16 @@ class Compare {
   nudgeOffset(n) {
     if (!this.ready()) { toast('左と右の動画をえらんでね'); return; }
     this.pauseBoth();
-    this.offset += n / this.playerR.fps;
-    this.playerR.seekTo(this.playerL.time + this.offset);
+    this.aR += n / this.playerR.fps;
+    this.playerR.seekTo(this.mapped(this.playerL.time));
     this.updateOffsetLabel();
   }
 
   updateOffsetLabel() {
-    const frames = Math.round(this.offset * this.playerR.fps);
-    $('offsetLabel').textContent = `ズレ: ${this.offset >= 0 ? '+' : ''}${this.offset.toFixed(3)}秒 (${frames >= 0 ? '+' : ''}${frames}コマ)`;
+    const off = this.aR - this.aL;
+    const fps = this.playerR.entry ? this.playerR.fps : 30;
+    const frames = Math.round(off * fps);
+    $('offsetLabel').textContent = `ズレ: ${off >= 0 ? '+' : ''}${off.toFixed(3)}秒 (${frames >= 0 ? '+' : ''}${frames}コマ)`;
   }
 
   alignBy(key) {
@@ -800,7 +892,8 @@ class Compare {
       return;
     }
     this.pauseBoth();
-    this.offset = tR - tL;
+    this.aL = tL;
+    this.aR = tR;
     this.seekBoth(tL);
     this.updateOffsetLabel();
     toast(`「${def.label}」のしゅんかんで合わせたよ!`);

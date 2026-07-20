@@ -1,5 +1,5 @@
 /* オフラインでも起動できるようにアプリ本体をキャッシュする */
-const CACHE = 'batting-form-v1';
+const CACHE = 'batting-form-v2';
 const FILES = [
   './',
   './index.html',
