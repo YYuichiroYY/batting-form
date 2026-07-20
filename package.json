@@ -1,0 +1,13 @@
+{
+  "name": "batting-form",
+  "productName": "バッティングフォーム",
+  "version": "1.0.0",
+  "description": "小学生向けバッティングフォーム見直しアプリ",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^37.0.0"
+  }
+}
